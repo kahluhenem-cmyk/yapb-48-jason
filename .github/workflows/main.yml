@@ -1,0 +1,109 @@
+name: build
+
+on:
+  push:
+    branches: [master, main, jasonmode]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    name: ${{ matrix.arch }}
+    env:
+      BUILD_DIR: build/ci-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [linux-x86, linux-x86-nosimd]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Normalize source directory
+        shell: bash
+        run: |
+          if [ ! -f CMakeLists.txt ]; then
+            CMAKE_FILE=$(find . -maxdepth 2 -name CMakeLists.txt | head -1)
+            if [ -n "$CMAKE_FILE" ]; then
+              SUBDIR=$(dirname "$CMAKE_FILE")
+              rm -rf "$SUBDIR/.github"
+              cp -a "$SUBDIR/." .
+            fi
+          fi
+
+      - name: Apply compatibility fix for 4.8
+        shell: bash
+        run: |
+          python3 -c '
+          p = "src/manager.cpp"
+          s = open(p).read().replace("target.length ()", "target.size ()").replace("if (bot_name.contains (needle))", "if (ystl::StringRef (bot_name).contains (needle))")
+          open(p, "w").write(s)
+          p = "src/control.cpp"
+          s = open(p).read().replace("target_arg.chars ()", "target_arg")
+          open(p, "w").write(s)
+          '
+
+      - name: Ensure submodules are populated
+        shell: bash
+        run: |
+          if [ -z "$(ls -A ext/linkage 2>/dev/null)" ]; then
+            rm -rf ext/linkage
+            git clone --recursive --depth 1 https://github.com/yapb/linkage.git ext/linkage
+          fi
+          if [ -z "$(ls -A ext/ystl 2>/dev/null)" ] || [ -z "$(ls -A ext/ystl/ext/printf 2>/dev/null)" ]; then
+            rm -rf ext/ystl
+            git clone --recursive --depth 1 https://github.com/yapb/ystl.git ext/ystl
+          fi
+
+      - name: Setup Zig
+        shell: bash
+        run: |
+          ZIG_VERSION=0.17.0
+          ZIG_DIR="$HOME/.local/zig"
+          mkdir -p "$ZIG_DIR"
+          curl -fsSL --retry 3 -o /tmp/zig.tar.xz \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          tar -xJ -f /tmp/zig.tar.xz -C "$ZIG_DIR" --strip-components=1
+          echo "$ZIG_DIR" >> $GITHUB_PATH
+          "$ZIG_DIR/zig" version
+
+      - name: Restore Zig cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-cache-0.17.0-${{ matrix.arch }}
+
+      - name: Configure
+        run: cmake --preset ci-${{ matrix.arch }}
+
+      - name: Build
+        run: cmake --build --preset ci-${{ matrix.arch }}
+
+      - name: Stage AMXX module (Linux)
+        shell: bash
+        run: |
+          for file in "$BUILD_DIR"/ext/amxx/yapb_amxx*.so; do
+            if [ -f "$file" ]; then
+              cp "$file" "$BUILD_DIR/"
+            fi
+          done
+
+      - name: Check ABI (i386)
+        shell: bash
+        run: |
+          so=$(ls $BUILD_DIR/ | grep -E '^yapb.*\.so$' | grep -v 'amxx' | head -1)
+          python3 tools/check_abi.py "$BUILD_DIR/$so" --arch i386 --max-glibc 2.17
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.arch }}
+          path: |
+            ${{ env.BUILD_DIR }}/yapb*.so
+          if-no-files-found: error
